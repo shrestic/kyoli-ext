@@ -7,6 +7,7 @@ interface ToolbarProps {
   onComment: () => void;
   onQuickTag: (tag: QuickTag) => void;
   onCopy: () => void;
+  onRedline?: () => void; // optional: strike-through annotation
   onDelete?: () => void; // optional (only for existing highlights)
   onClose: () => void;
 }
@@ -14,7 +15,7 @@ interface ToolbarProps {
 const iconBtn =
   'flex h-7 w-7 items-center justify-center rounded text-base leading-none hover:bg-gray-100 dark:hover:bg-gray-700';
 
-export function Toolbar({ onColor, onComment, onQuickTag, onCopy, onDelete, onClose }: ToolbarProps) {
+export function Toolbar({ onColor, onComment, onQuickTag, onCopy, onRedline, onDelete, onClose }: ToolbarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
 
   return (
@@ -52,6 +53,12 @@ export function Toolbar({ onColor, onComment, onQuickTag, onCopy, onDelete, onCl
       <button type="button" aria-label="Copy" onClick={onCopy} className={iconBtn}>
         📋
       </button>
+
+      {onRedline && (
+        <button type="button" aria-label="Redline" onClick={onRedline} className={iconBtn}>
+          ✏️
+        </button>
+      )}
 
       {onDelete && (
         <button type="button" aria-label="Delete" onClick={onDelete} className={iconBtn}>
