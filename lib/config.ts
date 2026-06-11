@@ -24,4 +24,8 @@ export const QUICK_TAGS: QuickTag[] = [
 ];
 
 export const DEFAULT_COLOR = '#FFF176';
+
+/** Highlight color swatches shown in the floating toolbar. */
+export const PALETTE: string[] = ['#FFF176', '#FFB74D', '#80CBC4', '#F48FB1', '#CE93D8', '#90CAF9'];
+
 export const STORAGE_KEYS = { token: 'kyoli:token', theme: 'kyoli:theme', shortcuts: 'kyoli:shortcuts' } as const;
