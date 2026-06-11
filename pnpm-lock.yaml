@@ -28,6 +28,9 @@ dependencies:
     version: 5.0.14(@types/react@19.2.17)(react@19.2.7)
 
 devDependencies:
+  '@tailwindcss/postcss':
+    specifier: ^4.3.0
+    version: 4.3.0
   '@tailwindcss/vite':
     specifier: ^4.0.0
     version: 4.3.0(vite@8.0.16)
@@ -92,6 +95,11 @@ packages:
       picomatch: 2.3.2
       source-map: 0.7.6
       yargs: 17.7.2
+    dev: true
+
+  /@alloc/quick-lru@5.2.0:
+    resolution: {integrity: sha512-UrcABB+4bUrFABwbluTIBErXwvbsU/V7TZWfmbgJfbkwiBuziS9gxdODUyuiecfdGQ85jglMW6juS3+z5TsKLw==}
+    engines: {node: '>=10'}
     dev: true
 
   /@apache-annotator/dom@0.2.0:
@@ -1310,6 +1318,16 @@ packages:
       '@tailwindcss/oxide-wasm32-wasi': 4.3.0
       '@tailwindcss/oxide-win32-arm64-msvc': 4.3.0
       '@tailwindcss/oxide-win32-x64-msvc': 4.3.0
+    dev: true
+
+  /@tailwindcss/postcss@4.3.0:
+    resolution: {integrity: sha512-Jm05Tjx+9yCLGv5qw1c+84Psds8MnyrEQYCB+FFk2lgGiUjlRqdxke4mVTuYrj2xnVZqKim2Apr5ySuQRYAw/w==}
+    dependencies:
+      '@alloc/quick-lru': 5.2.0
+      '@tailwindcss/node': 4.3.0
+      '@tailwindcss/oxide': 4.3.0
+      postcss: 8.5.15
+      tailwindcss: 4.3.0
     dev: true
 
   /@tailwindcss/vite@4.3.0(vite@8.0.16):
