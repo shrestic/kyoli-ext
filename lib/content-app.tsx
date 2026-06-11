@@ -51,8 +51,9 @@ export function ContentApp() {
   const [commentFor, setCommentFor] = useState<number | null>(null);
   const [commentPos, setCommentPos] = useState<{ x: number; y: number } | null>(null);
 
-  // Comment indicator badges, keyed by annotation id.
-  const badgeRef = useRef<Map<number, HTMLElement>>(new Map());
+  // Floating comment markers (overlay pins), in viewport coords.
+  const [markers, setMarkers] = useState<{ id: number; x: number; y: number }[]>([]);
+  const markerRafRef = useRef<number | null>(null);
 
   // Hover preview card state.
   const [hovered, setHovered] = useState<{ ann: Annotation; x: number; y: number } | null>(null);
@@ -72,45 +73,43 @@ export function ContentApp() {
     setAnnotations([...mapRef.current.values()]);
   }, []);
 
-  // ---- comment indicator badges ----------------------------------------
-  const removeBadge = useCallback((id: number) => {
-    const span = badgeRef.current.get(id);
-    if (span) {
-      span.remove();
-      badgeRef.current.delete(id);
-    }
-  }, []);
-
-  const clearAllBadges = useCallback(() => {
-    for (const span of badgeRef.current.values()) span.remove();
-    badgeRef.current.clear();
-  }, []);
-
-  const setBadge = useCallback(
-    (ann: Annotation) => {
-      const hasComment = !!ann.note || ann.attachments.length > 0;
-      if (!hasComment) return;
-      const marks = document.querySelectorAll(`[data-kyoli-id="${ann.id}"]:not([data-kyoli-badge])`);
-      const mark = marks[marks.length - 1] as HTMLElement | undefined;
-      if (!mark) return;
-      // Replace any existing badge for this id.
-      removeBadge(ann.id);
-      const span = document.createElement('span');
-      span.setAttribute('data-kyoli-id', String(ann.id));
-      span.setAttribute('data-kyoli-badge', '1');
-      span.textContent = (ann.sticker || '💬') + (ann.attachments.length ? ' 🖼️' : '');
-      span.style.cssText =
-        'cursor:pointer;font-size:0.8em;margin-left:2px;vertical-align:super;user-select:none;';
-      mark.after(span);
-      badgeRef.current.set(ann.id, span);
-    },
-    [removeBadge],
+  // ---- floating comment markers ----------------------------------------
+  const annHasComment = useCallback(
+    (a: Annotation) => !!a.note || a.attachments.length > 0,
+    [],
   );
+
+  // Recompute marker positions from the live highlight marks in the page DOM.
+  // Markers render `position: fixed`, so we use viewport coords directly.
+  const recomputeMarkers = useCallback(() => {
+    const list: { id: number; x: number; y: number }[] = [];
+    for (const a of mapRef.current.values()) {
+      if (!annHasComment(a)) continue;
+      const mark = document.querySelector(`[data-kyoli-id="${a.id}"]`) as HTMLElement | null;
+      if (!mark) continue;
+      const rect = mark.getBoundingClientRect();
+      // Skip marks fully off-screen to avoid clutter.
+      if (rect.bottom < 0 || rect.top > window.innerHeight) continue;
+      const x = Math.min(rect.right + 2, window.innerWidth - 24);
+      const y = Math.max(rect.top - 10, 4);
+      list.push({ id: a.id, x, y });
+    }
+    setMarkers(list);
+  }, [annHasComment]);
+
+  // rAF-throttled recompute for scroll/resize (those fire a lot).
+  const scheduleRecomputeMarkers = useCallback(() => {
+    if (markerRafRef.current != null) return;
+    markerRafRef.current = requestAnimationFrame(() => {
+      markerRafRef.current = null;
+      recomputeMarkers();
+    });
+  }, [recomputeMarkers]);
 
   // ---- load / re-anchor ------------------------------------------------
   const loadForUrl = useCallback(async () => {
     clearAllHighlights();
-    clearAllBadges();
+    setMarkers([]);
     mapRef.current.clear();
     syncMap();
     const api = apiRef.current;
@@ -128,7 +127,6 @@ export function ContentApp() {
         const range = await anchorWithRetry(a.selector as Selector, document.body);
         if (range) {
           renderHighlight(range, { id: a.id, kind: a.kind, color: a.color });
-          setBadge(a);
         } else {
           // best-effort orphan marking
           api.updateAnnotation(a.id, { status: 'orphaned' }).catch(() => {});
@@ -138,7 +136,12 @@ export function ContentApp() {
       }
     }
     syncMap();
-  }, [syncMap, clearAllBadges, setBadge]);
+    recomputeMarkers();
+    // Catch late reflow (ads, lazy content) settling after load.
+    requestAnimationFrame(recomputeMarkers);
+    setTimeout(recomputeMarkers, 300);
+    setTimeout(recomputeMarkers, 1000);
+  }, [syncMap, recomputeMarkers]);
 
   // ---- init session + api ----------------------------------------------
   useEffect(() => {
@@ -177,6 +180,7 @@ export function ContentApp() {
           .then((range) => {
             if (range && !document.querySelector(`[data-kyoli-id="${a.id}"]`)) {
               renderHighlight(range, { id: a.id, kind: a.kind, color: a.color });
+              recomputeMarkers();
             }
           })
           .catch(() => {});
@@ -190,7 +194,22 @@ export function ContentApp() {
       observer.disconnect();
       clearTimeout(timer);
     };
-  }, []);
+  }, [recomputeMarkers]);
+
+  // ---- track markers across scroll + resize (rAF-throttled) ------------
+  useEffect(() => {
+    const onScrollOrResize = () => scheduleRecomputeMarkers();
+    window.addEventListener('scroll', onScrollOrResize, { capture: true, passive: true });
+    window.addEventListener('resize', onScrollOrResize);
+    return () => {
+      window.removeEventListener('scroll', onScrollOrResize, true);
+      window.removeEventListener('resize', onScrollOrResize);
+      if (markerRafRef.current != null) {
+        cancelAnimationFrame(markerRafRef.current);
+        markerRafRef.current = null;
+      }
+    };
+  }, [scheduleRecomputeMarkers]);
 
   // ---- SPA route changes -----------------------------------------------
   useEffect(() => {
@@ -291,15 +310,15 @@ export function ContentApp() {
         } catch {
           renderHighlight(range, { id: ann.id, kind, color });
         }
-        setBadge(ann);
         syncMap();
+        recomputeMarkers();
         return ann;
       } catch (e) {
         console.error('[kyoli] createAnnotation failed', e);
         return null;
       }
     },
-    [authed, syncMap, setBadge],
+    [authed, syncMap, recomputeMarkers],
   );
 
   const dismissToolbar = useCallback(() => {
@@ -396,22 +415,22 @@ export function ContentApp() {
         .updateAnnotation(id, { note: data.note })
         .then((ann) => {
           mapRef.current.set(id, ann);
-          setBadge(ann);
           syncMap();
+          recomputeMarkers();
         })
         .catch((e) => {
           console.error('[kyoli] updateAnnotation failed', e);
           // Stale id (e.g. annotation deleted server-side): drop it locally so
-          // the page doesn't keep a dangling highlight/badge.
+          // the page doesn't keep a dangling highlight/marker.
           if (e instanceof Error && e.message === 'ANNOTATION_NOT_FOUND') {
             removeHighlight(id);
-            removeBadge(id);
             mapRef.current.delete(id);
             syncMap();
+            recomputeMarkers();
           }
         });
     },
-    [commentFor, syncMap, setBadge, removeBadge],
+    [commentFor, syncMap, recomputeMarkers],
   );
 
   const closeComment = useCallback(() => {
@@ -459,6 +478,21 @@ export function ContentApp() {
     hideTimerRef.current = setTimeout(() => setHovered(null), 250);
   }, [cancelHide]);
 
+  // Alias used by the floating markers (same hide-timer logic).
+  const scheduleHideHover = scheduleHide;
+
+  // Surface the hover card for a given annotation at viewport coords.
+  const showHoverForAnnotation = useCallback(
+    (ann: Annotation, x: number, y: number) => {
+      cancelHide();
+      const CARD_W = 288;
+      const cx = Math.min(Math.max(8, x), Math.max(8, window.innerWidth - CARD_W - 8));
+      const cy = Math.min(y, window.innerHeight - 8);
+      setHovered({ ann, x: cx, y: cy });
+    },
+    [cancelHide],
+  );
+
   useEffect(() => {
     const CARD_W = 288;
     const onMouseOver = (e: Event) => {
@@ -505,11 +539,11 @@ export function ContentApp() {
       console.error('[kyoli] deleteAnnotation failed', e);
     }
     removeHighlight(id);
-    removeBadge(id);
     mapRef.current.delete(id);
     syncMap();
+    recomputeMarkers();
     setHovered(null);
-  }, [hovered, removeBadge, syncMap]);
+  }, [hovered, syncMap, recomputeMarkers]);
 
   // ---- page note --------------------------------------------------------
   const bookmarkId = annotations[0]?.bookmark_id;
@@ -594,6 +628,26 @@ export function ContentApp() {
           />
         </div>
       )}
+
+      {markers.map((m) => {
+        const ann = mapRef.current.get(m.id);
+        if (!ann) return null;
+        return (
+          <button
+            key={m.id}
+            type="button"
+            aria-label="Xem ghi chú"
+            style={{ position: 'fixed', left: m.x, top: m.y, zIndex: 2147483644 }}
+            className="flex h-5 items-center gap-0.5 rounded-full border border-black/10 bg-white px-1.5 text-xs shadow-md hover:bg-gray-50 dark:bg-gray-800 dark:hover:bg-gray-700"
+            onMouseEnter={() => showHoverForAnnotation(ann, m.x, m.y + 18)}
+            onMouseLeave={scheduleHideHover}
+            onClick={() => showHoverForAnnotation(ann, m.x, m.y + 18)}
+          >
+            <span>{ann.sticker || '💬'}</span>
+            {ann.attachments.length > 0 && <span>🖼️</span>}
+          </button>
+        );
+      })}
 
       {hovered && (
         <div
