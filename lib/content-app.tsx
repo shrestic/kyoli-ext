@@ -7,6 +7,7 @@ import { createApi, type Api } from '@/lib/api';
 import { sessionStore } from '@/lib/session';
 import type { Annotation, Selector, Attachment } from '@/lib/schemas';
 import { describeRange, anchorWithRetry, anchorSelector } from '@/lib/anchor';
+import { canonicalizeUrl } from '@/lib/url';
 import { renderHighlight, removeHighlight, clearAllHighlights, type HighlightKind } from '@/lib/highlight';
 import { DEFAULT_COLOR, QUICK_TAGS, type QuickTag } from '@/lib/config';
 
@@ -193,10 +194,14 @@ export function ContentApp() {
 
   // ---- SPA route changes -----------------------------------------------
   useEffect(() => {
-    let last = location.href;
+    // Compare CANONICAL urls: many pages (ads/analytics) call pushState with
+    // query/hash noise that maps to the same canonical url — those must NOT
+    // wipe and reload the highlights.
+    let last = canonicalizeUrl(location.href);
     const onChange = () => {
-      if (location.href === last) return;
-      last = location.href;
+      const next = canonicalizeUrl(location.href);
+      if (next === last) return;
+      last = next;
       setToolbarPos(null);
       setCommentFor(null);
       setCommentPos(null);
@@ -396,9 +401,17 @@ export function ContentApp() {
         })
         .catch((e) => {
           console.error('[kyoli] updateAnnotation failed', e);
+          // Stale id (e.g. annotation deleted server-side): drop it locally so
+          // the page doesn't keep a dangling highlight/badge.
+          if (e instanceof Error && e.message === 'ANNOTATION_NOT_FOUND') {
+            removeHighlight(id);
+            removeBadge(id);
+            mapRef.current.delete(id);
+            syncMap();
+          }
         });
     },
-    [commentFor, syncMap, setBadge],
+    [commentFor, syncMap, setBadge, removeBadge],
   );
 
   const closeComment = useCallback(() => {
