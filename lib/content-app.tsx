@@ -1,13 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { computePosition, flip, shift, offset, type VirtualElement } from '@floating-ui/dom';
 import { Toolbar } from '@/components/Toolbar';
 import { CommentBox } from '@/components/CommentBox';
+import { HoverCard } from '@/components/HoverCard';
 import { Sidebar } from '@/components/Sidebar';
 import { createApi, type Api } from '@/lib/api';
 import { sessionStore } from '@/lib/session';
 import type { Annotation, Selector, Attachment } from '@/lib/schemas';
 import { describeRange, anchorWithRetry, anchorSelector } from '@/lib/anchor';
-import { renderHighlight, clearAllHighlights, type HighlightKind } from '@/lib/highlight';
+import { renderHighlight, removeHighlight, clearAllHighlights, type HighlightKind } from '@/lib/highlight';
 import { DEFAULT_COLOR, QUICK_TAGS, type QuickTag } from '@/lib/config';
 
 function faviconUrl(): string | undefined {
@@ -48,6 +48,14 @@ export function ContentApp() {
 
   // Comment box state: which annotation id it edits, plus position.
   const [commentFor, setCommentFor] = useState<number | null>(null);
+  const [commentPos, setCommentPos] = useState<{ x: number; y: number } | null>(null);
+
+  // Comment indicator badges, keyed by annotation id.
+  const badgeRef = useRef<Map<number, HTMLElement>>(new Map());
+
+  // Hover preview card state.
+  const [hovered, setHovered] = useState<{ ann: Annotation; x: number; y: number } | null>(null);
+  const hideTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Sidebar.
   const [sidebarOpen, setSidebarOpen] = useState(false);
@@ -63,9 +71,45 @@ export function ContentApp() {
     setAnnotations([...mapRef.current.values()]);
   }, []);
 
+  // ---- comment indicator badges ----------------------------------------
+  const removeBadge = useCallback((id: number) => {
+    const span = badgeRef.current.get(id);
+    if (span) {
+      span.remove();
+      badgeRef.current.delete(id);
+    }
+  }, []);
+
+  const clearAllBadges = useCallback(() => {
+    for (const span of badgeRef.current.values()) span.remove();
+    badgeRef.current.clear();
+  }, []);
+
+  const setBadge = useCallback(
+    (ann: Annotation) => {
+      const hasComment = !!ann.note || ann.attachments.length > 0;
+      if (!hasComment) return;
+      const marks = document.querySelectorAll(`[data-kyoli-id="${ann.id}"]:not([data-kyoli-badge])`);
+      const mark = marks[marks.length - 1] as HTMLElement | undefined;
+      if (!mark) return;
+      // Replace any existing badge for this id.
+      removeBadge(ann.id);
+      const span = document.createElement('span');
+      span.setAttribute('data-kyoli-id', String(ann.id));
+      span.setAttribute('data-kyoli-badge', '1');
+      span.textContent = (ann.sticker || '💬') + (ann.attachments.length ? ' 🖼️' : '');
+      span.style.cssText =
+        'cursor:pointer;font-size:0.8em;margin-left:2px;vertical-align:super;user-select:none;';
+      mark.after(span);
+      badgeRef.current.set(ann.id, span);
+    },
+    [removeBadge],
+  );
+
   // ---- load / re-anchor ------------------------------------------------
   const loadForUrl = useCallback(async () => {
     clearAllHighlights();
+    clearAllBadges();
     mapRef.current.clear();
     syncMap();
     const api = apiRef.current;
@@ -73,7 +117,8 @@ export function ContentApp() {
     let anns: Annotation[] = [];
     try {
       anns = await api.listAnnotations(location.href);
-    } catch {
+    } catch (e) {
+      console.error('[kyoli] listAnnotations failed', e);
       return;
     }
     for (const a of anns) {
@@ -82,6 +127,7 @@ export function ContentApp() {
         const range = await anchorWithRetry(a.selector as Selector, document.body);
         if (range) {
           renderHighlight(range, { id: a.id, kind: a.kind, color: a.color });
+          setBadge(a);
         } else {
           // best-effort orphan marking
           api.updateAnnotation(a.id, { status: 'orphaned' }).catch(() => {});
@@ -91,7 +137,7 @@ export function ContentApp() {
       }
     }
     syncMap();
-  }, [syncMap]);
+  }, [syncMap, clearAllBadges, setBadge]);
 
   // ---- init session + api ----------------------------------------------
   useEffect(() => {
@@ -153,6 +199,8 @@ export function ContentApp() {
       last = location.href;
       setToolbarPos(null);
       setCommentFor(null);
+      setCommentPos(null);
+      setHovered(null);
       void loadForUrl();
     };
     const origPush = history.pushState;
@@ -176,30 +224,31 @@ export function ContentApp() {
   }, [loadForUrl]);
 
   // ---- selection -> toolbar --------------------------------------------
+  // Position the toolbar directly from the selection rect (viewport coords,
+  // matching the toolbar's `position: fixed`). Placed above the selection,
+  // clamped into the viewport, flipped below when there's no room above.
   const positionToolbar = useCallback((rect: DOMRect) => {
-    const virtual: VirtualElement = { getBoundingClientRect: () => rect };
-    // a tiny 0x0 floating reference; we compute relative to viewport.
-    const floating = document.createElement('div');
-    floating.style.width = '220px';
-    floating.style.height = '40px';
-    computePosition(virtual, floating, {
-      placement: 'top',
-      middleware: [offset(8), flip(), shift({ padding: 8 })],
-    })
-      .then(({ x, y }) => setToolbarPos({ x, y }))
-      .catch(() => setToolbarPos({ x: rect.left, y: Math.max(rect.top - 48, 8) }));
+    const W = 280;
+    const H = 44;
+    let x = Math.min(Math.max(8, rect.left), Math.max(8, window.innerWidth - W - 8));
+    let y = rect.top - H;
+    if (y < 8) y = Math.min(rect.bottom + 8, window.innerHeight - H - 8);
+    setToolbarPos({ x, y });
   }, []);
 
   useEffect(() => {
     const onMouseUp = () => {
       if (commentFor !== null) return;
-      const range = currentSelectionRange();
-      if (!range) {
-        setToolbarPos(null);
-        return;
-      }
-      savedRangeRef.current = range.cloneRange();
-      positionToolbar(range.getBoundingClientRect());
+      // Defer so the browser has finalized the selection after mouseup.
+      setTimeout(() => {
+        const range = currentSelectionRange();
+        if (!range) {
+          setToolbarPos(null);
+          return;
+        }
+        savedRangeRef.current = range.cloneRange();
+        positionToolbar(range.getBoundingClientRect());
+      }, 0);
     };
     document.addEventListener('mouseup', onMouseUp);
     return () => document.removeEventListener('mouseup', onMouseUp);
@@ -213,7 +262,8 @@ export function ContentApp() {
       let selector: Selector;
       try {
         selector = await describeRange(range, document.body);
-      } catch {
+      } catch (e) {
+        console.error('[kyoli] describeRange failed', e);
         return null;
       }
       try {
@@ -236,13 +286,15 @@ export function ContentApp() {
         } catch {
           renderHighlight(range, { id: ann.id, kind, color });
         }
+        setBadge(ann);
         syncMap();
         return ann;
-      } catch {
+      } catch (e) {
+        console.error('[kyoli] createAnnotation failed', e);
         return null;
       }
     },
-    [authed, syncMap],
+    [authed, syncMap, setBadge],
   );
 
   const dismissToolbar = useCallback(() => {
@@ -285,6 +337,13 @@ export function ContentApp() {
   const handleComment = useCallback(() => {
     const range = savedRangeRef.current;
     if (!range) return;
+    // Capture the selection position BEFORE creating the annotation so the
+    // CommentBox renders just below the selection rather than the corner.
+    const rect = range.getBoundingClientRect();
+    const W = 280;
+    const x = Math.min(Math.max(8, rect.left), Math.max(8, window.innerWidth - W - 8));
+    const y = Math.min(rect.bottom + 8, window.innerHeight - 8);
+    setCommentPos({ x, y });
     // Create the annotation immediately (empty note) so the CommentBox can
     // upload attachments to its id; onSave then patches the note.
     void (async () => {
@@ -293,6 +352,7 @@ export function ContentApp() {
         setToolbarPos(null);
         setCommentFor(ann.id);
       } else {
+        setCommentPos(null);
         dismissToolbar();
       }
     })();
@@ -324,18 +384,27 @@ export function ContentApp() {
     (data: { note: string; attachments: Attachment[] }) => {
       const id = commentFor;
       setCommentFor(null);
+      setCommentPos(null);
       const api = apiRef.current;
       if (id == null || !api) return;
       api
         .updateAnnotation(id, { note: data.note })
         .then((ann) => {
           mapRef.current.set(id, ann);
+          setBadge(ann);
           syncMap();
         })
-        .catch(() => {});
+        .catch((e) => {
+          console.error('[kyoli] updateAnnotation failed', e);
+        });
     },
-    [commentFor, syncMap],
+    [commentFor, syncMap, setBadge],
   );
+
+  const closeComment = useCallback(() => {
+    setCommentFor(null);
+    setCommentPos(null);
+  }, []);
 
   // ---- pinpoint: arm next click ----------------------------------------
   useEffect(() => {
@@ -363,6 +432,71 @@ export function ContentApp() {
       (el as HTMLElement).style.outline = prev;
     }, 1200);
   }, []);
+
+  // ---- hover preview card ----------------------------------------------
+  const cancelHide = useCallback(() => {
+    if (hideTimerRef.current) {
+      clearTimeout(hideTimerRef.current);
+      hideTimerRef.current = null;
+    }
+  }, []);
+
+  const scheduleHide = useCallback(() => {
+    cancelHide();
+    hideTimerRef.current = setTimeout(() => setHovered(null), 250);
+  }, [cancelHide]);
+
+  useEffect(() => {
+    const CARD_W = 288;
+    const onMouseOver = (e: Event) => {
+      const target = e.target as Element | null;
+      const el = target?.closest?.('[data-kyoli-id]');
+      if (!el) return;
+      const id = Number(el.getAttribute('data-kyoli-id'));
+      const ann = mapRef.current.get(id);
+      if (!ann) return;
+      const rect = el.getBoundingClientRect();
+      const x = Math.min(Math.max(8, rect.left), Math.max(8, window.innerWidth - CARD_W - 8));
+      const y = Math.min(rect.bottom + 8, window.innerHeight - 8);
+      cancelHide();
+      setHovered({ ann, x, y });
+    };
+    const onMouseOut = (e: Event) => {
+      const target = e.target as Element | null;
+      if (!target?.closest?.('[data-kyoli-id]')) return;
+      scheduleHide();
+    };
+    document.addEventListener('mouseover', onMouseOver, true);
+    document.addEventListener('mouseout', onMouseOut, true);
+    return () => {
+      document.removeEventListener('mouseover', onMouseOver, true);
+      document.removeEventListener('mouseout', onMouseOut, true);
+    };
+  }, [cancelHide, scheduleHide]);
+
+  const handleHoverEdit = useCallback(() => {
+    if (!hovered) return;
+    const ann = hovered.ann;
+    setCommentFor(ann.id);
+    setCommentPos({ x: hovered.x, y: hovered.y });
+    setHovered(null);
+  }, [hovered]);
+
+  const handleHoverDelete = useCallback(async () => {
+    if (!hovered) return;
+    const id = hovered.ann.id;
+    const api = apiRef.current;
+    try {
+      if (api) await api.deleteAnnotation(id);
+    } catch (e) {
+      console.error('[kyoli] deleteAnnotation failed', e);
+    }
+    removeHighlight(id);
+    removeBadge(id);
+    mapRef.current.delete(id);
+    syncMap();
+    setHovered(null);
+  }, [hovered, removeBadge, syncMap]);
 
   // ---- page note --------------------------------------------------------
   const bookmarkId = annotations[0]?.bookmark_id;
@@ -433,16 +567,31 @@ export function ContentApp() {
         <div
           style={{
             position: 'fixed',
-            left: toolbarPos?.x ?? 16,
-            top: (toolbarPos?.y ?? 16) + 8,
+            left: commentPos?.x ?? 16,
+            top: commentPos?.y ?? 24,
             zIndex: 2147483646,
             width: 280,
           }}
         >
           <CommentBox
+            initialNote={mapRef.current.get(commentFor)?.note ?? ''}
             uploadFile={(file) => apiRef.current!.uploadAttachment(commentFor, file)}
             onSave={handleCommentSave}
-            onCancel={() => setCommentFor(null)}
+            onCancel={closeComment}
+          />
+        </div>
+      )}
+
+      {hovered && (
+        <div
+          style={{ position: 'fixed', left: hovered.x, top: hovered.y, zIndex: 2147483646 }}
+        >
+          <HoverCard
+            annotation={hovered.ann}
+            onEdit={handleHoverEdit}
+            onDelete={handleHoverDelete}
+            onMouseEnter={cancelHide}
+            onMouseLeave={scheduleHide}
           />
         </div>
       )}
